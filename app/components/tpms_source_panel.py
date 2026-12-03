@@ -52,6 +52,7 @@ SHEET_MODES = ("band", "distance")
 #=====================================================================================================================
 0 - (reserved)
 1 - _adapt_resolution
+1b - _geometry_to_signed_field
 2 - render_field_mode
 3 - load_STL
 4 - render_threshold
@@ -97,6 +98,46 @@ def _adapt_resolution(field:np.ndarray, params) -> np.ndarray:
     from triply import voxel_tools
     field = voxel_tools.interpolate_voxel_grid(field, params.resolution, params.resolution, params.resolution)
     return field
+
+
+# =====================================================================
+# 1b) _geometry_to_signed_field
+# =====================================================================
+def _geometry_to_signed_field(geometry: np.ndarray, params) -> np.ndarray:
+    """
+    ============================================================================
+    1b) _GEOMETRY_TO_SIGNED_FIELD
+    Turns a binary geometry mask into a smooth signed field on the TPMS grid:
+    > 0 inside, < 0 outside, 0 on the geometry surface (sub-voxel accurate).
+    ============================================================================
+
+    PARAMETERS
+    ----------
+    geometry : np.ndarray
+        Binary voxel array (solid where > 0.5), any shape.
+    params : TPMSParams
+        Generation settings bundle; params.resolution gives the target size
+        along each axis.
+
+    RETURNS
+    -------
+    signed_field : np.ndarray
+        Array of shape (params.resolution,) * 3, values in [-1, 1].
+
+    NOTES
+    -----
+    The mask is blurred (sigma = 1 target voxel) before resampling, so the
+    0.5 level follows the real surface instead of the voxel staircase.
+    Features thinner than ~2 voxels are smoothed away.
+    """
+    import scipy.ndimage
+    mask = (geometry > 0.5).astype(float)
+    # one target voxel, expressed in source voxels (at least 1 source voxel)
+    sigma = [max(1.0, source_size / params.resolution) for source_size in mask.shape]
+    smoothed = scipy.ndimage.gaussian_filter(mask, sigma=sigma, mode="nearest")
+    if smoothed.shape != (params.resolution, params.resolution, params.resolution):
+        smoothed = _adapt_resolution(smoothed, params)
+    return 2.0 * (smoothed - 0.5)
 
 
 # =====================================================================
@@ -486,16 +527,14 @@ def generate_ui_tpms(
 
             # ----- combine with imported geometry ------
             if params.geometry is not None:
-                if params.geometry.shape != (params.resolution, params.resolution, params.resolution):
-                    params.geometry = _adapt_resolution(params.geometry, params)
-                    params.geometry = params.geometry > 0.5
+                # smooth signed field (> 0 inside the geometry), combined with min / max (CSG on implicit fields)
+                geometry_field = _geometry_to_signed_field(params.geometry, params)
                 if params.combination_type == "Union":
-                    model.density_field[params.geometry > 0] = 1  # union: set solid where geometry is solid
-                    #model.density_field[geometry <= 0] = 0  # union: set solid where geometry is solid
+                    model.density_field = np.maximum(model.density_field, geometry_field)
                 elif params.combination_type == "Intersection":
-                    model.density_field[params.geometry == 0] = -1  # intersection: set non-solid where geometry is non-solid
+                    model.density_field = np.minimum(model.density_field, geometry_field)
                 elif params.combination_type == "Substraction":
-                    model.density_field[params.geometry > 0] = -1       # difference:  first, set solid where geometry is solid
+                    model.density_field = np.minimum(model.density_field, -geometry_field)
                 else:
                     st.error(f"Unknown combination type: {params.combination_type}")
 
