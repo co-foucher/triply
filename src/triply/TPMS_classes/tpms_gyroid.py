@@ -95,7 +95,11 @@ class GyroidModel(TPMSModel):
     # =====================================================================
     # 2b) _implicit_field_at
     # =====================================================================
-    def _implicit_field_at(self, x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+    def _implicit_field_at(self, 
+                           x: np.ndarray, 
+                           y: np.ndarray, 
+                           z: np.ndarray,
+                           mode: str = "classical") -> np.ndarray:
         """
         ============================================================================
         2b) _IMPLICIT_FIELD_AT
@@ -121,11 +125,22 @@ class GyroidModel(TPMSModel):
         py = self._value_at("py", self.py, x, y, z)
         pz = self._value_at("pz", self.pz, x, y, z)
 
-        return (
-            np.sin((2 * np.pi / px) * x) * np.cos((2 * np.pi / py) * y)
-            + np.sin((2 * np.pi / py) * y) * np.cos((2 * np.pi / pz) * z)
-            + np.sin((2 * np.pi / pz) * z) * np.cos((2 * np.pi / px) * x)
-        )
+        if mode == "classical":
+            return (
+                np.sin((2 * np.pi / px) * x) * np.cos((2 * np.pi / py) * y)
+                + np.sin((2 * np.pi / py) * y) * np.cos((2 * np.pi / pz) * z)
+                + np.sin((2 * np.pi / pz) * z) * np.cos((2 * np.pi / px) * x))
+        elif mode == "direct":
+            if px.shape != x.shape or py.shape != y.shape or pz.shape != z.shape:
+                raise ValueError("Advanced mode requires px, py, pz to have the same shape as x, y, z.")
+            return (
+                np.sin(2 * np.pi * px) * np.cos(2 * np.pi * py)
+                + np.sin(2 * np.pi * py) * np.cos(2 * np.pi * pz)
+                + np.sin(2 * np.pi * pz) * np.cos(2 * np.pi * px))
+        elif mode == "improved":
+            raise NotImplementedError("Improved mode is not implemented yet.")
+        else:   
+            raise ValueError(f"Unknown mode '{mode}'. Valid modes are 'classical', 'direct', and 'improved'.")
 
 # =====================================================================
 # 3) create_a_gyroid

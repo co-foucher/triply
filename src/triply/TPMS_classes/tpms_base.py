@@ -465,11 +465,11 @@ class TPMSModel:
     def compute_density_field(self,
                       mode: Optional[str] = None,
                       level: Union[float, np.ndarray] = 0.0,
-                      binary_output: bool = True) -> np.ndarray:
+                      binary_output: bool = False) -> np.ndarray:
         """
         ============================================================================
         5) COMPUTE_DENSITY_FIELD
-        Computes the binary density field (+1 solid, -1 empty) from this
+        Computes the density field (>0 in the solid, <0 in the empty) from this
         subclass's implicit surface F (see _implicit_field). Stores
         self.implicit_field and self.density_field, and returns the latter.
         ============================================================================
@@ -478,48 +478,44 @@ class TPMSModel:
         ----------
         mode : str, optional
             With F = implicit_field, t = thickness, L = level (t and L read
-            with _value_at, so scalars, arrays or point functions):
-            - None (default): uses this class's `DEFAULT_FIELD_MODE`.
-            - "band": two-sided shell, solid where |F - L| <= t.
-              A wall straddling the F == L surface; t is in F-value units,
-              not physical units.
-            - "signed": solid where F >= L (one side of the F == L surface).
-              `thickness` is not used.
-            - "signed_inverse": solid where F <= L (the other side).
-              `thickness` is not used.
-            - "distance": wall of physical thickness t around the F == L
-              surface:
-                1) binary = F > L
-                2) d = Euclidean distance (scipy distance_transform_edt,
-                   sampling = voxel spacing) from each voxel to the nearest
-                   voxel of the other phase (unsigned, physical units)
-                3) solid where d < t / 2
-            - "distance_fast": same as "distance", but with a taxicab
-              distance (distance_transform_cdt) counted in VOXELS, not
-              physical units: t is then compared with voxel counts, so it
-              only matches "distance" when the voxel spacing is 1.
+            with _value_at: scalars, arrays or point functions), the density
+            field is:
+            - None (default): this class's DEFAULT_FIELD_MODE.
+            - "band": t - |F - L|. Wall around the F == L surface; t is in
+              F-value units, not physical units.
+            - "signed": F - L. Solid on the F > L side; t not used.
+            - "signed_inverse": L - F. Solid on the F < L side; t not used.
+            - "distance": t/2 - |d|, d = signed distance (physical units) to
+              the F == L surface, by fast marching (scikit-fmm) on F - L.
+              Wall of physical thickness t.
+            - "distance_fast": same, with d ~= (F - L) / |grad F| (first
+              order). Accurate when t/2 is small compared with the surface's
+              radius of curvature.
 
         level : float or np.ndarray, optional
-            Value L of F defining the reference surface F == L, used by
-            every mode. May be a scalar or an ndarray matching x/y/z's
-            shape. Default 0.0.
-        
+            L, defining the reference surface F == L. Scalar or array of
+            x's shape. Default 0.0.
+
         binary_output : bool, optional
-            True (default): +1 where the solid is, -1 elsewhere.
-            False: the continuous field, positive in the solid: t - |F - L|, F - L,
-            L - F, or t/2 - distance for the distance modes.
+            False (default): the continuous field above.
+            True: +1 where the field is >= 0, -1 elsewhere.
 
         RETURNS
         -------
         density_field : np.ndarray
-            Same shape as x; +1/-1 or continuous, see binary_output.
+            Same shape as x; continuous, or +1/-1 if binary_output.
 
         RAISES
         ------
         RuntimeError
-            If scipy is not available ("distance" / "distance_fast").
+            If scikit-fmm is not available ("distance").
         ValueError
             If mode is not one of the five modes above.
+
+        NOTES
+        -----
+        Mesh the continuous field: marching cubes interpolates between
+        voxels, so a +1/-1 field gives a staircase surface.
         """
         if mode is None:
             mode = self.DEFAULT_FIELD_MODE
@@ -601,6 +597,9 @@ class TPMSModel:
                 self.density_field[mask] = 1
             else:
                 self.density_field = half_t - dist
+                # add a blur to smooth the edges of the wall band, using a gaussian filter
+                #from scipy.ndimage import gaussian_filter
+                #self.density_field = gaussian_filter(self.density_field, sigma=1)
             #logger.info("Max: %s, Min: %s", self.density_field.max(), self.density_field.min())
             return self.density_field
 
