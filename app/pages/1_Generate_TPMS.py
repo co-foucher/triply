@@ -24,11 +24,13 @@ Grid parameters (page)
 Implicit field (page + tpms_source_panel.render_period_input)
     tpms_implicit_field_source            radio          "Built-in type" / "Custom equation" / "Import from file"
     tpms_type_name                        selectbox      built-in surface
+    tpms_phase_mode                       segmented      "Classical" / "Direct" / "Improved" period definition (Cartesian only)
     tpms_period_{x}_source                segmented      "Constant" / "Custom" / "Import"
     tpms_p{x}                             number_input   constant period
     tpms_period_{x}_eq_text               text_area      custom period equation   (derived, render_equation_input)
     tpms_period_{x}_eq_preview            chart          its preview              (derived)
     tpms_period_{x}_matrix_path           plain state    imported period file     (browse_file, small_ui: no text box)
+    tpms_phase_{x}_source / _eq_text / _eq_preview / _matrix_path   same as tpms_period_{x}_*, for the phase in "Direct" mode
     tpms_custom_equation_text             text_area      custom implicit equation (derived, render_equation_input)
     tpms_custom_equation_preview          chart          its preview              (derived)
     tpms_field_matrix_path                text_input     imported implicit field  (browse_file)
@@ -199,6 +201,7 @@ class TPMSParams:
     px: Union[float, np.ndarray] = 5.0
     py: Union[float, np.ndarray] = 5.0
     pz: Union[float, np.ndarray] = 5.0
+    phase_mode: str = "classical"              # "classical"/"improved": px/py/pz are periods; "direct": phase fields in cycles
     px_function: Optional[Callable] = None     # period as a function of position ("Custom" source only), for adaptive meshing
     py_function: Optional[Callable] = None
     pz_function: Optional[Callable] = None
@@ -296,7 +299,7 @@ def _make_user_define_parameters(params: TPMSParams):
     params.x, params.y, params.z = make_grid(size_x = params.size_x, size_y = params.size_y, size_z = params.size_z, 
                                              resolution = params.resolution,
                                              origin_x = params.origin_x, origin_y = params.origin_y, origin_z = params.origin_z)
-    if params.implicit_field_source == "Built-in type":
+    if params.implicit_field_source == "Built-in type" and st.session_state.get("tpms_phase_mode", "Classical") != "Direct":
         period_around_axis_y = st.session_state.get("tpms_py", 5.0)     # .get allows you to set a default value: on the first run, tpmy_py is not yet in session_state
         period_around_axis_z = st.session_state.get("tpms_pz", 5.0)
         periods_for_rounding = (None, period_around_axis_y, period_around_axis_z)
@@ -311,6 +314,22 @@ def _make_user_define_parameters(params: TPMSParams):
     params.implicit_field_source = st.radio("Source", ["Built-in type", "Custom equation", "Import from file"], horizontal=True, key="tpms_implicit_field_source")
     if params.implicit_field_source == "Built-in type":
         params.type_name = st.selectbox("TPMS type", list(BUILTIN_TYPES.keys()), key="tpms_type_name")
+        # ------ period definition: classical (periods) or direct (phase fields) ------
+        if params.grid_mode == "Cartesian":
+            phase_mode_label = st.segmented_control(
+                "Period definition", ["Classical", "Direct", "Improved"],
+                default="Classical",
+                key="tpms_phase_mode",
+                help="Classical: give a period per axis, the equation uses sin(2\u03c0/P\u00b7x). "
+                     "Direct: give a phase field per axis (in cycles), the equation uses sin(2\u03c0\u00b7phase). "
+                     "Direct lets you grade the cell size without the distortions of a varying period. "
+                     "Improved: give a period per axis, like Classical, but it is integrated along its axis "
+                     "(sin(2\u03c0\u00b7\u222bdx/P)), so the local cell size is exactly the period you give.",
+            ) or "Classical"   # segmented_control returns None if the user deselects
+        else:
+            phase_mode_label = "Classical"
+            st.caption("Period definition: Classical (Direct and Improved are only available with the Cartesian grid).")
+        params.phase_mode = phase_mode_label.lower()
         c1, c2, c3 = st.columns(3)
         with c1:
             params.px, params.px_function = render_period_input(axis = 'X', params = params, disable_complex_options=False)

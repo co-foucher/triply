@@ -111,6 +111,12 @@ class DiamondModel(TPMSModel):
         Amplitude range: roughly [-√2, +√2].
         px, py, pz are read with _value_at(): a function set with
         set_point_function() if any, else self.px / self.py / self.pz.
+        Phase mode (see TPMSModel.set_phase_mode):
+          - "classical": X = 2π/px·x, Y = 2π/py·y, Z = 2π/pz·z (periods)
+          - "direct":    X = 2π·px,   Y = 2π·py,   Z = 2π·pz   (phase fields,
+            in cycles, same shape as x/y/z)
+          - "improved":  X = 2π·∫dx/px (periods, integrated along each axis
+            from the grid centre, see TPMSModel._improved_phase)
         ============================================================================
 
         PARAMETERS
@@ -129,9 +135,23 @@ class DiamondModel(TPMSModel):
         py = self._value_at("py", self.py, x, y, z)
         pz = self._value_at("pz", self.pz, x, y, z)
 
-        X = (2 * np.pi / px) * x
-        Y = (2 * np.pi / py) * y
-        Z = (2 * np.pi / pz) * z
+        # Phases X, Y, Z: classical (from periods) or direct (px/py/pz are phase fields, in cycles)
+        mode = getattr(self, "phase_mode", self.PHASE_MODE)
+        if mode == "classical":
+            X = (2 * np.pi / px) * x
+            Y = (2 * np.pi / py) * y
+            Z = (2 * np.pi / pz) * z
+        elif mode == "direct":
+            self._check_direct_phase_shapes(px, py, pz, x)
+            X = 2 * np.pi * px
+            Y = 2 * np.pi * py
+            Z = 2 * np.pi * pz
+        elif mode == "improved":
+            X = 2 * np.pi * self._improved_phase("px", x, y, z)
+            Y = 2 * np.pi * self._improved_phase("py", x, y, z)
+            Z = 2 * np.pi * self._improved_phase("pz", x, y, z)
+        else:
+            raise ValueError(f"Unknown mode '{mode}'. Valid modes are {self.PHASE_MODES}.")
         return (
             np.sin(X) * np.sin(Y) * np.sin(Z)
             + np.sin(X) * np.cos(Y) * np.cos(Z)

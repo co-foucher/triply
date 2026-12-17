@@ -98,8 +98,7 @@ class GyroidModel(TPMSModel):
     def _implicit_field_at(self, 
                            x: np.ndarray, 
                            y: np.ndarray, 
-                           z: np.ndarray,
-                           mode: str = "classical") -> np.ndarray:
+                           z: np.ndarray,) -> np.ndarray:
         """
         ============================================================================
         2b) _IMPLICIT_FIELD_AT
@@ -108,6 +107,12 @@ class GyroidModel(TPMSModel):
               + sin(2π/pz·z)·cos(2π/px·x)
         px, py, pz are read with _value_at(): a function set with
         set_point_function() if any, else self.px / self.py / self.pz.
+        Phase mode (see TPMSModel.set_phase_mode):
+          - "classical": X = 2π/px·x, Y = 2π/py·y, Z = 2π/pz·z (periods)
+          - "direct":    X = 2π·px,   Y = 2π·py,   Z = 2π·pz   (phase fields,
+            in cycles, same shape as x/y/z)
+          - "improved":  X = 2π·∫dx/px (periods, integrated along each axis
+            from the grid centre, see TPMSModel._improved_phase)
         ============================================================================
 
         PARAMETERS
@@ -124,6 +129,7 @@ class GyroidModel(TPMSModel):
         px = self._value_at("px", self.px, x, y, z)
         py = self._value_at("py", self.py, x, y, z)
         pz = self._value_at("pz", self.pz, x, y, z)
+        mode = getattr(self, "phase_mode", self.PHASE_MODE)
 
         if mode == "classical":
             return (
@@ -131,16 +137,21 @@ class GyroidModel(TPMSModel):
                 + np.sin((2 * np.pi / py) * y) * np.cos((2 * np.pi / pz) * z)
                 + np.sin((2 * np.pi / pz) * z) * np.cos((2 * np.pi / px) * x))
         elif mode == "direct":
-            if px.shape != x.shape or py.shape != y.shape or pz.shape != z.shape:
-                raise ValueError("Advanced mode requires px, py, pz to have the same shape as x, y, z.")
+            self._check_direct_phase_shapes(px, py, pz, x)
             return (
                 np.sin(2 * np.pi * px) * np.cos(2 * np.pi * py)
                 + np.sin(2 * np.pi * py) * np.cos(2 * np.pi * pz)
                 + np.sin(2 * np.pi * pz) * np.cos(2 * np.pi * px))
         elif mode == "improved":
-            raise NotImplementedError("Improved mode is not implemented yet.")
+            phase_x = self._improved_phase("px", x, y, z)
+            phase_y = self._improved_phase("py", x, y, z)
+            phase_z = self._improved_phase("pz", x, y, z)
+            return (
+                np.sin(2 * np.pi * phase_x) * np.cos(2 * np.pi * phase_y)
+                + np.sin(2 * np.pi * phase_y) * np.cos(2 * np.pi * phase_z)
+                + np.sin(2 * np.pi * phase_z) * np.cos(2 * np.pi * phase_x))
         else:   
-            raise ValueError(f"Unknown mode '{mode}'. Valid modes are 'classical', 'direct', and 'improved'.")
+            raise ValueError(f"Unknown mode '{mode}'. Valid modes are {self.PHASE_MODES}.")
 
 # =====================================================================
 # 3) create_a_gyroid
@@ -156,7 +167,7 @@ def create_a_gyroid(x: np.ndarray,
                     baseplate_thickness: float = 0.0,
                     step_size: int = 2,
                     simplification_factor=0.9,
-                    field_mode: str = "distance"):
+                    field_mode: str = "distance") -> bool:
     """
     ============================================================================
     3) CREATE_A_GYROID

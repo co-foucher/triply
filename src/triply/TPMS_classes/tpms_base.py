@@ -19,6 +19,9 @@ checks), and the generic create_a_tpms() pipeline.
 4b - TPMSModel._implicit_field_at
 4c - TPMSModel.set_point_function
 4d - TPMSModel._value_at
+4e - TPMSModel.set_phase_mode
+4f - TPMSModel._check_direct_phase_shapes
+4g - TPMSModel._improved_phase
 5 - TPMSModel.compute_density_field
 5b - TPMSModel.density_field_at
 5c - TPMSModel.compute_field (deprecated alias of compute_density_field)
@@ -184,6 +187,9 @@ class TPMSModel:
       self.px/self.py/self.pz. The zero-isosurface of F is the TPMS surface.
     - `DEFAULT_FIELD_MODE` : class attribute used by compute_density_field() when no
       `mode` is given (default "distance").
+    - `PHASE_MODE` : class attribute, default phase mode ("classical"). Each
+      subclass's _implicit_field_at() reads the model's phase mode and
+      computes its equation accordingly (see set_phase_mode()).
 
     NOTES
     -----
@@ -202,6 +208,17 @@ class TPMSModel:
     #: may override this (e.g. a type whose natural default is "band" rather
     #: than "distance").
     DEFAULT_FIELD_MODE: str = "distance"
+
+    #: Default phase mode, used when set_phase_mode() was not called on a model.
+    #: "classical": px/py/pz are periods (X = 2π/px·x).
+    #: "direct":    px/py/pz are phase fields in cycles (X = 2π·px), same shape as x/y/z.
+    #: "improved":  px/py/pz are periods, integrated along their axis from the grid
+    #:              centre (X = 2π·∫dx/px), so the local period is exactly px.
+    PHASE_MODE: str = "classical"
+    PHASE_MODES: tuple = ("classical", "direct", "improved")
+    #: Gauss-Legendre points used by "improved" mode to integrate a period given
+    #: as a function (set_point_function). 8 is exact to ~1e-13 for smooth gradings.
+    PHASE_QUADRATURE_POINTS: int = 8
 
     # =====================================================================
     # 2) __init__
@@ -458,7 +475,373 @@ class TPMSModel:
         if np.shape(value) == np.shape(x):
             return value
         raise ValueError(f"{name} grid is not the same shape as x: {np.shape(value)} vs {np.shape(x)}. {name}")
+
+    # =====================================================================
+    # 4e) set_phase_mode
+    # =====================================================================
+    def set_phase_mode(self, mode: str) -> None:
+        """
+        ============================================================================
+        4e) SET_PHASE_MODE
+        Chooses how px, py, pz are used in the implicit equation, for this
+        model only. Without a call, the class default PHASE_MODE is used.
+        ============================================================================
+
+        PARAMETERS
+        ----------
+        mode : str
+            - "classical": px/py/pz are periods, X = 2π/px·x.
+            - "direct": px/py/pz are phase fields in cycles, X = 2π·px. They
+              must be arrays with the same shape as x/y/z (x / P gives the
+              classical result for a constant period P).
+            - "improved": px/py/pz are periods, like "classical", but
+              integrated along their axis from the grid centre
+              (X = 2π·∫dx/px), so a varying period gives exactly that local
+              period instead of the distortion of x/px (see _improved_phase).
+
+        RETURNS
+        -------
+        None
+
+        EXAMPLE
+        -------
+        >>> model = DiamondModel(x, y, z, x / 5.0, y / 5.0, z / 5.0, thickness)
+        >>> model.set_phase_mode("direct")
+        >>> field = model.compute_density_field()
+        """
+        if mode not in self.PHASE_MODES:
+            raise ValueError(f"Unknown phase mode {mode!r}: must be one of {self.PHASE_MODES}.")
+        self.phase_mode = mode
+
+    # =====================================================================
+    # 4f) _check_direct_phase_shapes
+    # =====================================================================
+    def _check_direct_phase_shapes(self, px, py, pz, x: np.ndarray) -> None:
+        """
+        ============================================================================
+        4f) _CHECK_DIRECT_PHASE_SHAPES
+        In "direct" mode, px, py, pz are phase fields: they must be arrays
+        with the same shape as the points x. Raises ValueError otherwise.
+        ============================================================================
+
+        PARAMETERS
+        ----------
+        px, py, pz : float or np.ndarray
+            Phases at the points, as returned by _value_at().
+        x : np.ndarray
+            The points (x coordinates), any shape.
+
+        RETURNS
+        -------
+        None
+        """
+        # np.shape() also works on plain Python floats (which have no .shape)
+        if not (np.shape(px) == np.shape(py) == np.shape(pz) == np.shape(x)):
+            raise ValueError(
+                "Direct mode requires px, py, pz to be arrays with the same shape as x, y, z "
+                f"(got px {np.shape(px)}, py {np.shape(py)}, pz {np.shape(pz)}, x {np.shape(x)}).")
     
+    # =====================================================================
+    # 4g) _improved_phase
+    # =====================================================================
+    def _improved_phase(self, name: str, x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        """
+        ============================================================================
+        4g) _IMPROVED_PHASE
+        Phase along one axis for the "improved" mode, in cycles: the number of
+        periods counted from the centre of the grid, along this axis only.
+            px: phase_x(x, y, z) = ∫ from x_centre to x of ds / px(s, y, z)
+        (same for py along y and pz along z). The period obtained along the
+        axis is then exactly the period asked: d(phase_x)/dx = 1/px.
+        A period that also changes ACROSS its axis still tilts the pattern.
+        ============================================================================
+
+        PARAMETERS
+        ----------
+        name : str
+            "px", "py" or "pz". Also selects the axis: x, y or z.
+        x, y, z : np.ndarray
+            Points, any shape (all three the same).
+
+        RETURNS
+        -------
+        phase : np.ndarray
+            Phase in cycles, same shape as x. 0 at the centre of the grid.
+
+        NOTES
+        -----
+        How 1/p is integrated depends on how the period was defined:
+        - point function: Gauss-Legendre quadrature (PHASE_QUADRATURE_POINTS
+          points between the centre and each point). Works at any points, so
+          regular and adaptive meshing get the same phase.
+        - constant: (x - x_centre) / px, no integration needed.
+        - array on the grid: cumulative trapezoidal rule along the axis. Only
+          at the grid points, and the grid must be built with indexing="ij".
+        """
+        axis = ("px", "py", "pz").index(name)
+        points = (x, y, z)
+        period = getattr(self, name)
+        point_function = self.point_functions.get(name)
+
+        # centre of the model's grid along this axis: where the phase is 0
+        grid = (self.x, self.y, self.z)[axis]
+        centre = 0.5 * (float(grid.min()) + float(grid.max()))
+
+        def _check_positive(values):
+            # "not (> 0)" also catches NaN
+            if not np.all(np.asarray(values) > 0):
+                raise ValueError(f"Improved mode: {name} must be > 0 everywhere.")
+
+        # 1. function of position: integrate from the centre to each point
+        if point_function is not None:
+            nodes, weights = np.polynomial.legendre.leggauss(self.PHASE_QUADRATURE_POINTS)
+            distance = points[axis] - centre
+            mean_inverse = np.zeros(np.shape(x))
+            for node, weight in zip(nodes, weights):
+                # position of this quadrature point, between the centre and each point
+                position = list(points)
+                position[axis] = centre + 0.5 * (node + 1.0) * distance
+                values = point_function(*position)
+                _check_positive(values)
+                mean_inverse += 0.5 * weight / values
+            return distance * mean_inverse
+
+        _check_positive(period)
+
+        # 2. constant: the integral is a simple division
+        if np.isscalar(period):
+            return (points[axis] - centre) / period
+
+        # 3. array on the grid: only valid at the grid points themselves
+        for point, own in zip(points, (self.x, self.y, self.z)):
+            if point is not own and not np.array_equal(point, own):
+                raise ValueError(f"{name} is an array known only on the grid: the improved mode cannot "
+                                 "compute it at other points. Use set_point_function() instead.")
+
+        # coordinates along the axis, taken on one line of the grid
+        line = [0] * grid.ndim
+        line[axis] = slice(None)
+        coordinate = grid[tuple(line)]
+        steps = np.diff(coordinate)
+        if steps.size == 0 or not np.all(steps > 0):
+            raise ValueError('Improved mode: the grid must be increasing and built with indexing="ij".')
+
+        # trapezoidal rule: mean of 1/p over each step, times the step, then running sum
+        inverse = np.moveaxis(1.0 / period, axis, -1)
+        phase = np.zeros(inverse.shape)
+        np.cumsum(0.5 * (inverse[..., 1:] + inverse[..., :-1]) * steps, axis=-1, out=phase[..., 1:])
+
+        # phase = 0 at the centre, which falls between two voxels if their number is even
+        right = int(np.clip(np.searchsorted(coordinate, centre), 1, coordinate.size - 1))
+        fraction = (centre - coordinate[right - 1]) / steps[right - 1]
+        phase -= (1 - fraction) * phase[..., right - 1:right] + fraction * phase[..., right:right + 1]
+        return np.moveaxis(phase, -1, axis)
+    
+    # =====================================================================
+    # 4h) optimize_phase
+    # =====================================================================
+    def optimize_phase(self,
+                       orthogonality_weight: float = 1.0,
+                       alignment_weight: float = 1.0,
+                       smoothness_weight: float = 1.0,
+                       max_iterations: int = 200,
+                       tolerance: float = 1e-10) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+        """
+        ============================================================================
+        4h) OPTIMIZE_PHASE
+        Phase fields (in cycles) whose local period 1/|∇φ| matches px, py, pz
+        as closely as possible while keeping the cells undistorted. Starts from
+        the "improved" phase (_improved_phase) and minimizes, with L-BFGS, the
+        mean over the grid of:
+            E = Σ_s log²(p_s·|∇φ_s|)              period
+              + λ Σ_{s<t} cos²(∇φ_s, ∇φ_t)        90° between the three fields
+              + μ Σ_s sin²(∇φ_s, e_s)             each field along its own axis
+              + ν Σ_s Σ_a (p_s·h_a·∂²φ_s/∂a²)²     no voxel-scale noise
+        The result is meant for the "direct" phase mode.
+        ============================================================================
+
+        PARAMETERS
+        ----------
+        orthogonality_weight : float, optional
+            λ. How strongly the three fields must cross at 90°. Default 1.0.
+        alignment_weight : float, optional
+            μ. How strongly ∇φx stays along x (and y, z). 0 lets the cells
+            rotate freely. Default 1.0.
+        smoothness_weight : float, optional
+            ν. Penalizes the jump between the forward and backward differences
+            of φ (p·h·∂²φ/∂a², h the grid step). Central differences cannot see
+            a voxel-scale zigzag of φ, so without this term the optimizer fills
+            φ with noise that shows in the gyroid. Default 1.0.
+        max_iterations : int, optional
+            L-BFGS iterations. Default 200.
+        tolerance : float, optional
+            Stops when E decreases by less than this (relative). Default 1e-10.
+
+        RETURNS
+        -------
+        phase_x, phase_y, phase_z : np.ndarray
+            Optimized phases in cycles, same shape as x.
+        info : dict
+            "start" and "end": the terms of E (period, orthogonality,
+            alignment, smoothness) before and after, unweighted; "iterations"; "message".
+
+        NOTES
+        -----
+        - Grid only: x, y, z must be a uniform grid built with indexing="ij",
+          at least 3 points per axis.
+        - ∇φ uses the same central differences as np.gradient.
+        - Memory: about 20 arrays of the grid's size (float64).
+
+        EXAMPLE
+        -------
+        >>> model = GyroidModel(x, y, z, px, py, pz, thickness)
+        >>> phase_x, phase_y, phase_z, info = model.optimize_phase()
+        >>> optimized = GyroidModel(x, y, z, phase_x, phase_y, phase_z, thickness)
+        >>> optimized.set_phase_mode("direct")
+        """
+        from scipy.optimize import minimize
+
+        shape = self.x.shape
+        voxels = self.x.size
+        lam = orthogonality_weight
+        mu = alignment_weight
+        nu = smoothness_weight
+
+        # 1. grid steps (uniform, indexing="ij")
+        steps = []
+        for coordinate in (self.x[:, 0, 0], self.y[0, :, 0], self.z[0, 0, :]):
+            step = np.diff(coordinate)
+            if step.size < 2 or not np.allclose(step, step[0]) or step[0] <= 0:
+                raise ValueError('optimize_phase: the grid must be uniform, increasing, built with '
+                                 'indexing="ij", with at least 3 points per axis.')
+            steps.append(float(step[0]))
+
+        # 2. target periods on the grid, and the starting phase
+        periods = np.empty((3,) + shape)
+        start = np.empty((3,) + shape)
+        for s, name in enumerate(("px", "py", "pz")):
+            periods[s, :, :, :] = self._value_at(name, getattr(self, name), self.x, self.y, self.z)
+            start[s, :, :, :] = self._improved_phase(name, self.x, self.y, self.z)
+
+        def _derivative(field, axis):
+            # ∂field/∂axis, central inside, one-sided on the faces (as np.gradient)
+            f = np.moveaxis(field, axis, 0)
+            d = np.empty_like(f)
+            d[1:-1, :, :] = (f[2:, :, :] - f[:-2, :, :]) / (2 * steps[axis])
+            d[0, :, :] = (f[1, :, :] - f[0, :, :]) / steps[axis]
+            d[-1, :, :] = (f[-1, :, :] - f[-2, :, :]) / steps[axis]
+            return np.moveaxis(d, 0, axis)
+
+        def _derivative_transpose(adjoint, axis):
+            # transpose of _derivative: brings dE/d(∂φ/∂axis) back onto φ
+            a = np.moveaxis(adjoint, axis, 0)
+            out = np.zeros_like(a)
+            out[2:, :, :] += a[1:-1, :, :] / (2 * steps[axis])
+            out[:-2, :, :] -= a[1:-1, :, :] / (2 * steps[axis])
+            out[1, :, :] += a[0, :, :] / steps[axis]
+            out[0, :, :] -= a[0, :, :] / steps[axis]
+            out[-1, :, :] += a[-1, :, :] / steps[axis]
+            out[-2, :, :] -= a[-1, :, :] / steps[axis]
+            return np.moveaxis(out, 0, axis)
+
+        def _second_difference(field, axis):
+            # h·∂²field/∂axis² on the interior points (3-point stencil)
+            f = np.moveaxis(field, axis, 0)
+            return np.moveaxis((f[2:, :, :] - 2.0 * f[1:-1, :, :] + f[:-2, :, :]) / steps[axis], 0, axis)
+
+        def _second_difference_transpose(adjoint, axis):
+            # transpose of _second_difference
+            a = np.moveaxis(adjoint, axis, 0) / steps[axis]
+            out = np.zeros((a.shape[0] + 2,) + a.shape[1:])
+            out[2:, :, :] += a
+            out[1:-1, :, :] -= 2.0 * a
+            out[:-2, :, :] += a
+            return np.moveaxis(out, 0, axis)
+
+        def _interior(field, axis):
+            # field without its first and last layer along axis
+            f = np.moveaxis(field, axis, 0)
+            return np.moveaxis(f[1:-1, :, :], 0, axis)
+
+        def _energy(flat, with_gradient=True):
+            phases = flat.reshape((3,) + shape)
+
+            # grad[s, a] = ∂φ_s/∂a
+            grad = np.empty((3, 3) + shape)
+            for s in range(3):
+                for a in range(3):
+                    grad[s, a, :, :, :] = _derivative(phases[s, :, :, :], a)
+            norm2 = np.sum(grad ** 2, axis=1) + 1e-30
+            norm = np.sqrt(norm2)
+            d_grad = np.zeros_like(grad)
+
+            # period: log²(p·|∇φ|), so twice and half the period cost the same,
+            # and a vanishing gradient (infinite period) costs infinitely much
+            residual = np.log(periods * norm)
+            e_period = float(np.sum(residual ** 2))
+            d_grad += (2.0 * residual / norm2)[:, np.newaxis, :, :, :] * grad
+
+            # orthogonality: cos²(∇φ_s, ∇φ_t)
+            e_orthogonal = 0.0
+            for s, t in ((0, 1), (0, 2), (1, 2)):
+                dot = np.sum(grad[s, :, :, :, :] * grad[t, :, :, :, :], axis=0)
+                inverse = 1.0 / (norm2[s, :, :, :] * norm2[t, :, :, :])
+                cos2 = dot ** 2 * inverse
+                e_orthogonal += float(np.sum(cos2))
+                d_grad[s, :, :, :, :] += lam * (2.0 * dot * inverse * grad[t, :, :, :, :]
+                                                - 2.0 * cos2 / norm2[s, :, :, :] * grad[s, :, :, :, :])
+                d_grad[t, :, :, :, :] += lam * (2.0 * dot * inverse * grad[s, :, :, :, :]
+                                                - 2.0 * cos2 / norm2[t, :, :, :] * grad[t, :, :, :, :])
+
+            # alignment: sin²(∇φ_s, e_s) = 1 - (∂φ_s/∂s)² / |∇φ_s|²
+            e_alignment = 0.0
+            for s in range(3):
+                own = grad[s, s, :, :, :]
+                e_alignment += float(np.sum(1.0 - own ** 2 / norm2[s, :, :, :]))
+                d_grad[s, :, :, :, :] += mu * 2.0 * own ** 2 / norm2[s, :, :, :] ** 2 * grad[s, :, :, :, :]
+                d_grad[s, s, :, :, :] -= mu * 2.0 * own / norm2[s, :, :, :]
+
+            # smoothness: (p·h·∂²φ/∂a²)², on the interior points
+            e_smooth = 0.0
+            d_phases = np.zeros((3,) + shape)
+            for s in range(3):
+                for a in range(3):
+                    period = _interior(periods[s, :, :, :], a)
+                    jump = period * _second_difference(phases[s, :, :, :], a)
+                    e_smooth += float(np.sum(jump ** 2))
+                    if with_gradient:
+                        d_phases[s, :, :, :] += nu * _second_difference_transpose(2.0 * jump * period, a)
+
+            terms = {"period": e_period / voxels,
+                     "orthogonality": e_orthogonal / voxels,
+                     "alignment": e_alignment / voxels,
+                     "smoothness": e_smooth / voxels}
+            total = (terms["period"] + lam * terms["orthogonality"]
+                     + mu * terms["alignment"] + nu * terms["smoothness"])
+            if not with_gradient:
+                return total, terms
+
+            # back from ∇φ to φ
+            for s in range(3):
+                for a in range(3):
+                    d_phases[s, :, :, :] += _derivative_transpose(d_grad[s, a, :, :, :], a)
+            return total, d_phases.ravel() / voxels
+
+        # 3. minimize
+        start_total, start_terms = _energy(start.ravel(), with_gradient=False)
+        result = minimize(_energy, start.ravel(), jac=True, method="L-BFGS-B",
+                          options={"maxiter": max_iterations, "ftol": tolerance, "gtol": 0.0})
+        _, end_terms = _energy(result.x, with_gradient=False)
+        logger.info(f"optimize_phase: E {start_total:.3e} -> {result.fun:.3e} "
+                    f"in {result.nit} iterations ({result.message})")
+
+        phases = result.x.reshape((3,) + shape)
+        info = {"start": start_terms, "end": end_terms,
+                "iterations": int(result.nit), "message": str(result.message)}
+        return phases[0, :, :, :], phases[1, :, :, :], phases[2, :, :, :], info
+
+
+
     # =====================================================================
     # 5) compute_density_field
     # =====================================================================
@@ -713,6 +1096,7 @@ class TPMSModel:
             Zperiod=self.pz,
             thickness=self.thickness,
             gyroid_field=self.density_field,
+            phase_mode=getattr(self, "phase_mode", self.PHASE_MODE),
         )
 
     # =====================================================================
@@ -752,8 +1136,12 @@ class TPMSModel:
         obj.px, obj.py, obj.pz = px, py, pz
         obj.thickness = t
         obj.density_field = density_field
+        obj.implicit_field = None
+        obj.point_functions = {}
         obj.verts = None
         obj.faces = None
+        # phase mode: files saved before it was stored fall back to the class default
+        obj.phase_mode = io_ops.load_phase_mode(infile, default=cls.PHASE_MODE)
         return obj
 
     # =====================================================================

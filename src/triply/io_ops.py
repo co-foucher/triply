@@ -15,6 +15,7 @@ as .npz.
 2 - (reserved) write_step
 3 - save_gyroid_matrices
 4 - load_gyroid_matrices
+4b - load_phase_mode
 #=====================================================================================================================
 """
 
@@ -113,6 +114,7 @@ def save_gyroid_matrices(
     Zperiod: Union[float, np.ndarray],
     thickness: Union[float, np.ndarray],
     gyroid_field: np.ndarray,
+    phase_mode: str = None,
     ):
     """
     ============================================================================
@@ -207,7 +209,9 @@ def save_gyroid_matrices(
         Yperiod=Yperiod,
         Zperiod=Zperiod,
         thickness=thickness,
-        gyroid_field = gyroid_field
+        gyroid_field = gyroid_field,
+        # optional: only written when given, so the archive stays unchanged otherwise
+        **({"phase_mode": np.array(phase_mode)} if phase_mode is not None else {}),
     )
 
     logger.info(f"Saved matrices successfully to: {outfile}")
@@ -290,3 +294,34 @@ def load_gyroid_matrices(infile: str):
     logger.info(f"Matrices successfully loaded from: {infile}")
 
     return Xres, Yres, Zres, Xperiod, Yperiod, Zperiod, thickness, gyroid_field
+
+
+# =====================================================================
+# 4b) load_phase_mode
+# =====================================================================
+def load_phase_mode(infile: str, default: str = "classical") -> str:
+    """
+    ============================================================================
+    4b) LOAD_PHASE_MODE
+    Reads the TPMS phase mode ("classical", "direct", ...) stored by
+    save_gyroid_matrices(phase_mode=...). Files saved without it give default.
+    ============================================================================
+
+    PARAMETERS
+    ----------
+    infile : str
+        Path to the .npz file (extension optional, as in load_gyroid_matrices).
+    default : str, optional
+        Returned when the file has no phase mode (default "classical").
+
+    RETURNS
+    -------
+    phase_mode : str
+    """
+    infile = str(infile)
+    if not infile.endswith(".npz"):
+        infile += ".npz"
+    with np.load(infile) as loaded_file:
+        if "phase_mode" in loaded_file.files:
+            return str(loaded_file["phase_mode"])
+    return default

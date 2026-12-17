@@ -401,7 +401,8 @@ def find_unsupported_adaptive_inputs(params) -> list:
                                               ("Y", params.py, params.py_function),
                                               ("Z", params.pz, params.pz_function)):
             if np.ndim(period) != 0 and period_function is None:
-                reasons.append(f"Period {axis} imported from a file is only known on the grid: use Constant or Custom.")
+                name = "Phase" if params.phase_mode == "direct" else "Period"
+                reasons.append(f"{name} {axis} imported from a file is only known on the grid: use Custom.")
 
     # threshold and thickness: a constant, or a Custom equation (kept as a function) are fine; an imported matrix is not
     if np.ndim(params.threshold) != 0 and params.threshold_function is None:
@@ -483,6 +484,8 @@ def generate_ui_tpms(
             if params.implicit_field_source == "Built-in type":
                 if params.grid_mode == "Cartesian":
                     model = BUILTIN_TYPES[params.type_name](params.x, params.y, params.z, params.px, params.py, params.pz, params.thickness)
+                    # "classical"/"improved": px/py/pz are periods; "direct": they are phase fields (in cycles)
+                    model.set_phase_mode(params.phase_mode)
                     # custom periods: keep their functions, so the model can evaluate them at any point (adaptive meshing)
                     for name, period_function in (("px", params.px_function), ("py", params.py_function), ("pz", params.pz_function)):
                         if period_function is not None:
@@ -621,6 +624,10 @@ def render_period_input(
     field, plus the widget for whichever source is selected. Replaces three
     near-identical copies of this logic (one per axis) that used to live
     inline in 1_Generate_TPMS.py.
+    In "direct" phase mode (params.phase_mode), the input is a phase field
+    in cycles ("Phase <axis>") instead of a period: Constant is not offered
+    (a constant phase is not a TPMS), and its widgets use their own keys
+    (tpms_phase_{x}_...) so switching modes keeps both sets of inputs.
     ============================================================================
 
     PARAMETERS
@@ -630,52 +637,62 @@ def render_period_input(
         error messages.
     params : TPMSParams
         Generation settings bundle; params.resolution gives the target grid
-        size, used to validate/resample an imported period field.
+        size, used to validate/resample an imported period field;
+        params.phase_mode ("classical" / "direct") chooses period or phase.
     default : float, optional
         Default value for the "Constant" number_input (default 5.0).
-    
+    disable_complex_options : bool, optional
+        Only offer "Constant" (classical mode only).
+
     RETURNS
     -------
     period : float, np.ndarray, or None
-        The period on the grid.
+        The period (classical) or phase (direct) on the grid.
     period_function : callable or None
         For the "Custom" source only: the same equation as a function of ANY
         points, period_function(x, y, z), given to the model with
         set_point_function() so that adaptive meshing can evaluate it.
         None for the other sources.
     """
-    # ------ select source: constant vs imported matrix -----
-    if not disable_complex_options:
-        source = st.segmented_control(
-            f"Period {axis}", ["Constant", "Custom", "Import"],
-            default="Constant",
-            key=f"tpms_period_{axis.lower()}_source",
-        )
+    direct = params.phase_mode == "direct"
+    a = axis.lower()
+    name = "Phase" if direct else "Period"          # shown in labels and messages
+    key_root = f"tpms_phase_{a}" if direct else f"tpms_period_{a}"
+
+    # ------ select source: constant vs custom vs imported matrix -----
+    if direct:
+        options, default_source = ["Custom", "Import"], "Custom"
+    elif not disable_complex_options:
+        options, default_source = ["Constant", "Custom", "Import"], "Constant"
     else:
-        source = st.segmented_control(
-            f"Period {axis}", ["Constant"],
-            default="Constant",
-            key=f"tpms_period_{axis.lower()}_source",
-        )
+        options, default_source = ["Constant"], "Constant"
+    source = st.segmented_control(
+        f"{name} {axis}", options,
+        default=default_source,
+        key=f"{key_root}_source",
+        help=("Phase field in cycles: the equation uses sin(2\u03c0\u00b7phase). "
+              f"'{a} / 5.0' gives the same result as a constant period of 5.") if direct else None,
+    )
     # ------ if source == constant ------
     if source == "Constant":
         return st.number_input(
             f"Period {axis}", value=default, min_value=0.01,
-            key=f"tpms_p{axis.lower()}",label_visibility="collapsed",
+            key=f"tpms_p{a}",label_visibility="collapsed",
         ), None
 
     # ------ if source == custom ------
     if source == "Custom":
         custom_period_equation = render_equation_input(
-            label=f"Custom Period {axis} equation",
-            default_equation=f"2.0 + 4.0 * {axis.lower()} / max(abs({axis.lower()}))",
-            key_prefix=f"tpms_period_{axis.lower()}_eq",
+            label=f"Custom {name} {axis} equation",
+            default_equation=(f"{a} / 5.0" if direct
+                              else f"2.0 + 4.0 * {a} / max(abs({a}))"),
+            key_prefix=f"{key_root}_eq",
             size_x=params.size_x, size_y=params.size_y, size_z=params.size_z,
             origin_x=params.origin_x, origin_y=params.origin_y, origin_z=params.origin_z
         )
         if custom_period_equation is None:
-            st.error(f"Please enter a valid custom Period {axis} equation.")
-            return 5.0, None
+            st.error(f"Please enter a valid custom {name} {axis} equation.")
+            return (None if direct else 5.0), None
         else:
             custom_period = evaluate_custom_inputs(
                 custom_period_equation, params.u, params.v, params.w
@@ -684,26 +701,30 @@ def render_period_input(
             custom_period_function = make_field_function(
                 custom_period_equation, params.u, params.v, params.w
             )
-            return np.array(custom_period), custom_period_function
+            custom_period = np.array(custom_period)
+            if direct and custom_period.shape != params.x.shape:
+                # e.g. a constant equation: a phase must vary in space
+                custom_period = np.broadcast_to(custom_period, params.x.shape).copy()
+            return custom_period, custom_period_function
 
     # ------ if source == import ------
     # Render the "Browse..." button and 
     browse_file(
-        key=f"tpms_period_{axis.lower()}_matrix_path",
-        title=f"Select a {axis.upper()}-period matrix file",
+        key=f"{key_root}_matrix_path",
+        title=f"Select a {axis.upper()}-{name.lower()} matrix file",
         filetypes=[("Numpy files", "*.npy"), ("All files", "*.*")],
         small_ui=True,
     )
     # import the matrix from file
     period_matrix = import_matrix_from_file(
-        file_path=st.session_state[f"tpms_period_{axis.lower()}_matrix_path"]
+        file_path=st.session_state[f"{key_root}_matrix_path"]
     )
     # validate the imported matrix
     if period_matrix is None:
-        st.error(f"Please select a valid {axis.upper()}-period matrix file.")
+        st.error(f"Please select a valid {axis.upper()}-{name.lower()} matrix file.")
         return None, None  # import failed / no file picked yet - already reported
     elif period_matrix.ndim != 3:
-        st.error(f"Please select a valid 3D array for Period {axis}.")
+        st.error(f"Please select a valid 3D array for {name} {axis}.")
         return None, None
     elif period_matrix.shape != (params.resolution,) * 3:
         period_matrix = _adapt_resolution(period_matrix, params)
